@@ -1,6 +1,7 @@
 /* Shared address search and MapLibre coordinate picker.
  * Pages provide the map container and coordinate inputs, then use the returned
- * setCoords() method when another feature (such as photo GPS) supplies a point.
+ * setCoords() and clear() methods when another feature supplies a point or
+ * the page needs to reset the picker.
  */
 (function(global) {
   'use strict';
@@ -56,6 +57,37 @@
       return true;
     }
 
+    function hideResults() {
+      resultsElement.innerHTML = '';
+      resultsElement.style.display = 'none';
+    }
+
+    function clear() {
+      if (searchController) {
+        searchController.abort();
+        searchController = null;
+      }
+      if (searchTimer) {
+        clearTimeout(searchTimer);
+        searchTimer = null;
+      }
+
+      if (marker) {
+        marker.remove();
+        marker = null;
+      }
+
+      if (latitudeInput) latitudeInput.value = '';
+      if (longitudeInput) longitudeInput.value = '';
+      if (addressInput) addressInput.value = '';
+      hideResults();
+
+      map.flyTo({
+        center: options.defaultCenter || [0, 20],
+        zoom: options.defaultZoom || 0
+      });
+    }
+
     map.on('click', function(event) {
       setCoords(event.lngLat.lat, event.lngLat.lng, false);
     });
@@ -71,11 +103,6 @@
         if (!isNaN(lat) && !isNaN(lng)) setCoords(lat, lng, true);
       });
     });
-
-    function hideResults() {
-      resultsElement.innerHTML = '';
-      resultsElement.style.display = 'none';
-    }
 
     async function searchAddress(query) {
       if (searchController) searchController.abort();
@@ -144,7 +171,7 @@
       }
     });
 
-    return { map: map, setCoords: setCoords };
+    return { map: map, setCoords: setCoords, clear: clear };
   }
 
   global.initAddressPicker = initAddressPicker;
