@@ -1,22 +1,159 @@
-"""Image upload helpers used by plaque submission workflows."""
+"""Image storage and upload workflows for public submissions and admin routes."""
 
 import hashlib
 import io
 import os
+import sqlite3
+import uuid
 import warnings
+from typing import BinaryIO, Optional
 
 from flask import current_app, has_app_context
 from markupsafe import escape
-from PIL import Image
+from PIL import Image, ImageOps
 
-from config import ALLOWED_EXT, MAX_FILE_MB, MAX_IMAGE_PIXELS
+from config import (
+    ALLOWED_EXT,
+    MAX_FILE_MB,
+    MAX_IMAGE_PIXELS,
+    THUMB_DIR,
+    THUMB_SIZE,
+    UPLOAD_DIR,
+)
 from database import get_db
-import models
-from models import make_thumbnail, new_image_filename, new_thumb_filename, subdir_path
+from models import subdir_path
 
 
 def _setting(name: str, default):
     return current_app.config.get(name, default) if has_app_context() else default
+
+
+def upload_dir() -> str:
+    return _setting("UPLOAD_FOLDER", UPLOAD_DIR)
+
+
+def thumb_dir() -> str:
+    return _setting("THUMB_FOLDER", THUMB_DIR)
+
+
+def image_path(filename: str) -> str:
+    return subdir_path(upload_dir(), filename)
+
+
+def thumbnail_path(filename: str) -> str:
+    return subdir_path(thumb_dir(), filename)
+
+
+def new_image_filename(ext: str) -> str:
+    return f"{uuid.uuid4().hex}.{ext}"
+
+
+def new_thumb_filename() -> str:
+    return f"{uuid.uuid4().hex}_thumb.jpg"
+
+
+def _save_thumbnail(img: Image.Image, filename: str) -> Optional[str]:
+    try:
+        side = max(THUMB_SIZE) * 2
+        img.draft("RGB", (side, side))
+        img = ImageOps.exif_transpose(img)
+        ImageOps.fit(img.convert("RGB"), THUMB_SIZE, Image.LANCZOS).save(
+            thumbnail_path(filename), "JPEG", quality=82, optimize=True
+        )
+        return filename
+    except Exception:
+        return None
+
+
+def make_thumbnail(image_filename: str, thumb_filename: str) -> Optional[str]:
+    """Create a thumbnail from a saved upload file."""
+    try:
+        with Image.open(image_path(image_filename)) as img:
+            return _save_thumbnail(img, thumb_filename)
+    except Exception:
+        return None
+
+
+def make_thumbnail_from_bytes(
+    image_bytes: bytes, thumb_filename: str
+) -> Optional[str]:
+    """Create a thumbnail from raw image bytes."""
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            return _save_thumbnail(img, thumb_filename)
+    except Exception:
+        return None
+
+
+def store_image(data: bytes, ext: str) -> dict:
+    """Write an image and its thumbnail to the configured storage directories."""
+    filename = new_image_filename(ext)
+    with open(image_path(filename), "wb") as image_handle:
+        image_handle.write(data)
+
+    thumb_filename = new_thumb_filename()
+    thumb_ok = make_thumbnail(filename, thumb_filename)
+    return {
+        "filename": filename,
+        "thumb": thumb_filename if thumb_ok else None,
+    }
+
+
+def delete_image_files(image_filename: str | None, thumb_filename: str | None) -> None:
+    """Remove image files, ignoring files that have already been removed."""
+    for path in (
+        image_path(image_filename) if image_filename else None,
+        thumbnail_path(thumb_filename) if thumb_filename else None,
+    ):
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
+def add_image_to_plaque(
+    db: sqlite3.Connection,
+    plaque_id: int,
+    file_obj: BinaryIO,
+    ext: str,
+    is_primary: bool = False,
+    sort_order: int = 0,
+) -> dict:
+    """Save an image and add its metadata to a plaque."""
+    data = file_obj.read()
+    image_hash = hashlib.sha256(data).hexdigest()
+    existing = db.execute(
+        "SELECT id FROM plaque_images WHERE plaque_id=? AND image_hash=?",
+        (plaque_id, image_hash),
+    ).fetchone()
+    if existing:
+        return {"image_file": None, "thumb_file": None, "duplicate": True}
+
+    stored = store_image(data, ext)
+    db.execute(
+        "INSERT INTO plaque_images"
+        " (plaque_id, image_file, thumb_file, image_hash, is_primary, sort_order)"
+        " VALUES (?,?,?,?,?,?)",
+        (
+            plaque_id,
+            stored["filename"],
+            stored["thumb"],
+            image_hash,
+            1 if is_primary else 0,
+            sort_order,
+        ),
+    )
+    if is_primary:
+        db.execute(
+            "UPDATE plaques SET image_file=?, thumb_file=? WHERE id=?",
+            (stored["filename"], stored["thumb"], plaque_id),
+        )
+    return {
+        "image_file": stored["filename"],
+        "thumb_file": stored["thumb"],
+        "duplicate": False,
+    }
 
 
 def _validate_image(data: bytes, max_pixels: int) -> str | None:
@@ -63,8 +200,6 @@ def save_images(image_files: list) -> tuple[list[dict], list[str]]:
     allowed_ext = _setting("ALLOWED_EXT", ALLOWED_EXT)
     max_file_mb = _setting("MAX_FILE_MB", MAX_FILE_MB)
     max_image_pixels = _setting("MAX_IMAGE_PIXELS", MAX_IMAGE_PIXELS)
-    upload_dir = _setting("UPLOAD_FOLDER", models.UPLOAD_DIR)
-
     image_files = [file for file in image_files if file and file.filename]
     if not image_files:
         return saved_images, ["At least one image is required."]
@@ -121,16 +256,11 @@ def save_images(image_files: list) -> tuple[list[dict], list[str]]:
             )
             continue
 
-        filename = new_image_filename(ext)
-        with open(subdir_path(upload_dir, filename), "wb") as image_handle:
-            image_handle.write(data)
-
-        thumb_filename = new_thumb_filename()
-        thumb_ok = make_thumbnail(filename, thumb_filename)
+        stored = store_image(data, ext)
         saved_images.append(
             {
-                "filename": filename,
-                "thumb": thumb_filename if thumb_ok else None,
+                "filename": stored["filename"],
+                "thumb": stored["thumb"],
                 "hash": image_hash,
                 "original_name": image_file.filename,
             }
@@ -141,17 +271,5 @@ def save_images(image_files: list) -> tuple[list[dict], list[str]]:
 
 def cleanup_saved_images(saved_images: list[dict]) -> None:
     """Remove upload and thumbnail files when a submission cannot be saved."""
-    upload_dir = _setting("UPLOAD_FOLDER", models.UPLOAD_DIR)
-    thumb_dir = _setting("THUMB_FOLDER", models.THUMB_DIR)
     for saved_image in saved_images:
-        paths = [(upload_dir, saved_image.get("filename"))]
-        if saved_image.get("thumb"):
-            paths.append((thumb_dir, saved_image["thumb"]))
-
-        for directory, filename in paths:
-            if not filename:
-                continue
-            try:
-                os.remove(subdir_path(directory, filename))
-            except OSError:
-                pass
+        delete_image_files(saved_image.get("filename"), saved_image.get("thumb"))
