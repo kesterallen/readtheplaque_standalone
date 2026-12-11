@@ -25,8 +25,6 @@ from config import (
     PER_PAGE,
     SHARE_IMAGE_MAX_MB,
     SITE_URL,
-    THUMB_DIR,
-    UPLOAD_DIR,
 )
 from routes.api import _get_closest_plaques
 from services.images import cleanup_saved_images, save_images
@@ -49,9 +47,9 @@ from models import (
     plaque_to_dict,
     sanitise_description,
     path_to_lat_lng_zoom,
-    subdir_path,
     thumb_url,
 )
+from services.images import image_path, thumb_dir, upload_dir
 
 import os
 
@@ -264,7 +262,7 @@ def _share_image(plaque: dict) -> tuple[str, str]:
     fetch it (see SHARE_IMAGE_MAX_MB); otherwise use the thumbnail.
     """
     try:
-        size = os.path.getsize(subdir_path(UPLOAD_DIR, plaque["image_file"]))
+        size = os.path.getsize(image_path(plaque["image_file"]))
     except OSError:
         size = None
     if size is not None and size <= SHARE_IMAGE_MAX_MB * 1024 * 1024:
@@ -553,15 +551,17 @@ def counts():
 # ── File serving ──────────────────────────────────────────────────────────────
 @public_bp.route("/uploads/<path:filename>")
 def uploaded_file(filename):
-    fp = os.path.join(UPLOAD_DIR, filename)
+    directory = upload_dir()
+    fp = os.path.join(directory, filename)
     if not os.path.exists(fp):
         return _placeholder_jpeg(filename), 200, {"Content-Type": "image/jpeg"}
-    return send_from_directory(UPLOAD_DIR, filename)
+    return send_from_directory(directory, filename)
 
 
 @public_bp.route("/thumbs/<path:filename>")
 def thumb_file(filename):
-    fp = os.path.join(THUMB_DIR, filename)
+    directory = thumb_dir()
+    fp = os.path.join(directory, filename)
     if not os.path.exists(fp):
         return _placeholder_jpeg(filename), 200, {"Content-Type": "image/jpeg"}
-    return send_from_directory(THUMB_DIR, filename)
+    return send_from_directory(directory, filename)

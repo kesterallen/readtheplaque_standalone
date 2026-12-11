@@ -19,23 +19,25 @@ from flask import (
 )
 from PIL import Image
 
-from config import ADMIN_PASSWORD, ADMIN_PASSWORD_HASH, ALLOWED_EXT, PER_PAGE, THUMB_DIR, UPLOAD_DIR
+from config import ADMIN_PASSWORD, ADMIN_PASSWORD_HASH, ALLOWED_EXT, PER_PAGE
 from database import get_db
 from models import (
-    add_image_to_plaque,
     get_images_for_plaque,
     get_tags_for_plaque,
     image_url,
-    make_thumbnail,
     make_or_update_slug,
-    new_image_filename,
-    new_thumb_filename,
     parse_tags,
     plaque_to_dict,
     set_tags_for_plaque,
-    subdir_path,
     sync_primary_image,
     thumb_url,
+)
+from services.images import (
+    add_image_to_plaque,
+    delete_image_files,
+    image_path,
+    make_thumbnail,
+    store_image,
 )
 
 admin_bp = Blueprint("admin", __name__, url_prefix="/admin")
@@ -220,13 +222,7 @@ def reject(plaque_id):
             "SELECT image_file, thumb_file FROM plaques WHERE id=?", (plaque_id,)
         ).fetchone()
         if row:
-            for col, folder in [("image_file", UPLOAD_DIR), ("thumb_file", THUMB_DIR)]:
-                f = row[col]
-                if f:
-                    try:
-                        os.remove(subdir_path(folder, f))
-                    except OSError:
-                        pass
+            delete_image_files(row["image_file"], row["thumb_file"])
             db.execute("DELETE FROM plaques WHERE id=?", (plaque_id,))
     return jsonify({"ok": True})
 
@@ -289,27 +285,14 @@ def edit(plaque_id):
     new_image = request.files.get("image")
     new_img_file = row["image_file"]
     new_thumb_file = row["thumb_file"]
+    new_image_ext = None
 
     if new_image and new_image.filename:
         ext = new_image.filename.rsplit(".", 1)[-1].lower()
         if ext not in ALLOWED_EXT:
             errors.append(f"Allowed image types: {', '.join(ALLOWED_EXT)}")
         else:
-            filename = new_image_filename(ext)
-            new_image.save(subdir_path(UPLOAD_DIR, filename))
-            thumb_filename = new_thumb_filename()
-            thumb_ok = make_thumbnail(filename, thumb_filename)
-            for old_f, folder in [
-                (row["image_file"], UPLOAD_DIR),
-                (row["thumb_file"], THUMB_DIR),
-            ]:
-                if old_f:
-                    try:
-                        os.remove(subdir_path(folder, old_f))
-                    except OSError:
-                        pass
-            new_img_file = filename
-            new_thumb_file = thumb_filename if thumb_ok else None
+            new_image_ext = ext
 
     if errors:
         return render_template(
@@ -317,36 +300,50 @@ def edit(plaque_id):
             proposed_fixes=proposed_fixes
         )
 
+    stored_image = None
+    if new_image_ext:
+        stored_image = store_image(new_image.read(), new_image_ext)
+        new_img_file = stored_image["filename"]
+        new_thumb_file = stored_image["thumb"]
+
     set_featured = bool(request.form.get("set_featured"))
     tag_names = parse_tags(request.form.get("tags", ""))
 
-    with get_db() as db:
-        set_tags_for_plaque(db, plaque_id, tag_names)
-        if set_featured:
-            db.execute("UPDATE plaques SET is_featured=0")
-        # Regenerate slug if title changed
-        new_slug = row["slug"]
-        if title != row["title"]:
-            new_slug = make_or_update_slug(db, title, exclude_id=plaque_id)
-        db.execute(
-            "UPDATE plaques SET slug=?, title=?, description=?, latitude=?, longitude=?,"
-            " submitted_by=?, approved=?, is_featured=?, image_file=?, thumb_file=?,"
-            " updated_at=? WHERE id=?",
-            (
-                new_slug,
-                title,
-                description,
-                lat,
-                lng,
-                submitted_by,
-                approved,
-                1 if set_featured else 0,
-                new_img_file,
-                new_thumb_file,
-                datetime.datetime.now(datetime.UTC),
-                plaque_id,
-            ),
-        )
+    try:
+        with get_db() as db:
+            set_tags_for_plaque(db, plaque_id, tag_names)
+            if set_featured:
+                db.execute("UPDATE plaques SET is_featured=0")
+            # Regenerate slug if title changed
+            new_slug = row["slug"]
+            if title != row["title"]:
+                new_slug = make_or_update_slug(db, title, exclude_id=plaque_id)
+            db.execute(
+                "UPDATE plaques SET slug=?, title=?, description=?, latitude=?, longitude=?,"
+                " submitted_by=?, approved=?, is_featured=?, image_file=?, thumb_file=?,"
+                " updated_at=? WHERE id=?",
+                (
+                    new_slug,
+                    title,
+                    description,
+                    lat,
+                    lng,
+                    submitted_by,
+                    approved,
+                    1 if set_featured else 0,
+                    new_img_file,
+                    new_thumb_file,
+                    datetime.datetime.now(datetime.UTC),
+                    plaque_id,
+                ),
+            )
+    except Exception:
+        if stored_image:
+            delete_image_files(stored_image["filename"], stored_image["thumb"])
+        raise
+
+    if stored_image:
+        delete_image_files(row["image_file"], row["thumb_file"])
 
     if approved:
         url = url_for("public.plaque_detail", slug=new_slug)
@@ -403,7 +400,7 @@ def rotate(plaque_id):
     if not row:
         return jsonify({"ok": False, "error": "Not found"}), 404
 
-    img_path = subdir_path(UPLOAD_DIR, row["image_file"])
+    img_path = image_path(row["image_file"])
     if not os.path.exists(img_path):
         return jsonify({"ok": False, "error": "Image file not found"}), 404
 
@@ -511,15 +508,7 @@ def image_delete(image_id):
         ).fetchone()[0]
         if count <= 1:
             return jsonify({"ok": False, "error": "Cannot delete the only image"}), 400
-        for f, folder in [
-            (img["image_file"], UPLOAD_DIR),
-            (img["thumb_file"], THUMB_DIR),
-        ]:
-            if f:
-                try:
-                    os.remove(subdir_path(folder, f))
-                except OSError:
-                    pass
+        delete_image_files(img["image_file"], img["thumb_file"])
         db.execute("DELETE FROM plaque_images WHERE id=?", (image_id,))
         if img["is_primary"]:
             db.execute(

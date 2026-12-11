@@ -8,7 +8,6 @@ from flask import Flask
 from PIL import Image
 
 import database
-import models
 from routes import public
 
 
@@ -22,9 +21,6 @@ class SubmissionTests(unittest.TestCase):
 
         self.patches = [
             patch.object(database, "DB_PATH", self.db_path),
-            patch.object(public, "UPLOAD_DIR", self.upload_dir),
-            patch.object(models, "UPLOAD_DIR", self.upload_dir),
-            patch.object(models, "THUMB_DIR", self.thumb_dir),
             patch.object(public, "check_honeypot", return_value=False),
             patch.object(public, "check_rate_limit", return_value=(True, None)),
             patch.object(public, "verify_captcha", return_value=(True, None)),
@@ -37,6 +33,10 @@ class SubmissionTests(unittest.TestCase):
         database.init_db()
         self.app = Flask(__name__)
         self.app.secret_key = "test-secret"
+        self.app.config.update(
+            UPLOAD_FOLDER=self.upload_dir,
+            THUMB_FOLDER=self.thumb_dir,
+        )
         self.app.register_blueprint(public.public_bp)
         self.client = self.app.test_client()
 

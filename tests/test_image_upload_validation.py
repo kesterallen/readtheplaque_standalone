@@ -9,7 +9,7 @@ from PIL import Image
 from werkzeug.datastructures import FileStorage
 
 from app import create_app
-from services.images import cleanup_saved_images, save_images
+from services.images import cleanup_saved_images, save_images, store_image
 
 
 def image_bytes(size=(8, 8), image_format="PNG"):
@@ -65,6 +65,29 @@ class ImageUploadValidationTests(unittest.TestCase):
                          saved[0]["filename"][:2] / saved[0]["filename"]).is_file())
         self.assertIsNotNone(saved[0]["thumb"])
         cleanup_saved_images(saved)
+
+    def test_store_image_uses_configured_storage_directories(self):
+        stored = store_image(image_bytes(), "png")
+
+        upload_path = (
+            Path(self.temp_dir.name)
+            / "uploads"
+            / stored["filename"][:2]
+            / stored["filename"]
+        )
+        thumb_path = (
+            Path(self.temp_dir.name)
+            / "thumbs"
+            / stored["thumb"][:2]
+            / stored["thumb"]
+        )
+        self.assertTrue(upload_path.is_file())
+        self.assertTrue(thumb_path.is_file())
+        cleanup_saved_images(
+            [{"filename": stored["filename"], "thumb": stored["thumb"]}]
+        )
+        self.assertFalse(upload_path.exists())
+        self.assertFalse(thumb_path.exists())
 
 
 if __name__ == "__main__":

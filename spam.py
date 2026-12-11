@@ -125,15 +125,6 @@ def check_honeypot(form_data) -> bool:
     return bool(form_data.get(HONEYPOT_FIELD, "").strip())
 
 
-# ── Rate limiting (in-memory, per IP) ─────────────────────────────────────────
-# Uses a simple sliding-window counter stored in a module-level dict.
-# This is per-process; on multi-worker Gunicorn each worker has its own counter.
-# Good enough for a low-traffic community site — no Redis dependency needed.
-
-_rate_lock = Lock()
-_rate_store: dict[str, list[float]] = defaultdict(list)
-
-
 # ── Content checks ─────────────────────────────────────────────────────────────
 
 # URLs in title are almost always spam
